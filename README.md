@@ -117,6 +117,39 @@ python auction/auction_collector.py test-sweep   # 盘后自测翻页机制，�
 
 采集器自带**旧快照闸门**：东财会成片返回上一时刻的旧副本，每次扫描按 `f124`（行情时刻）逐只校验，旧页整页重拉，两轮仍旧则标 `suspect=1` 并告警。`suspect` 只是标记，数值照写不删——判不判用它由下游决定。
 
+### 盘后股票池与概念成分
+
+```bash
+# 请求指定日期的涨停、炸板和跌停池；省略 --date 时使用北京时间当天
+python collect_market_activity.py pools --date 2026-12-24
+
+# 采集当前概念列表并分批采集成分；同一天可重复执行以继续未完成部分
+python collect_market_activity.py concepts --max-boards 20
+
+# 查看最近一次尝试、保留的可用记录以及概念成分进度
+python collect_market_activity.py status --date 2026-12-24
+```
+
+- 数据保存在 `$ASTOCK_HOME/astock_data/market_activity/source-cache.sqlite`；未设置 `ASTOCK_HOME` 时使用本仓目录。记录包含接口、请求日期、获取时间、AKShare 版本、字段、返回行、数据摘要与失败状态。保存的是 **AKShare 返回的表格**，不是供应商原始 HTTP 响应。
+- 股票池的请求日期由上游接口接收，返回表未提供逐行日期或完整覆盖证明；数据行可用并不代表日期和覆盖已经核验。空表、异常、缺字段和无效代码分别记录，不解释为零家。原始采集不按 ST 或北交所过滤，下游自行声明筛选口径。
+- 概念列表及成分是获取时的当前数据，逐个成分记录获取时间；不支持用当前成分回填过去日期。[AKShare 概念接口说明](https://github.com/akfamily/akshare/blob/main/docs/data/stock/stock_board.md) 同一日期、同一列表版本下可分批续采；跨日采集会建立新日期的列表版本。上游限流时停止本轮，连续三次成分失败时停止；默认请求间隔 1.5 秒，可用 `--delay` 调整。
+- 已成功保存的记录默认复用。`pools --refresh` 或 `concepts --refresh` 请求新版本；失败不会覆盖旧版本，最新尝试和旧成功记录可分别查询。当日数据在北京时间 15:00 后采集；历史股票池也不能自动证明日期和覆盖完整。
+- 工具服务可调用该入口并管理任务；当前项目的数据源页面尚未接入这一任务。请勿在同一目录同时启动多个相同采集任务，以免重复请求上游。备份时停止写入后复制数据库，或使用 SQLite 在线备份。
+
+读取缓存时可以区分最近一次尝试与最后一次成功版本：
+
+```python
+from pathlib import Path
+from market_activity.store import Cache
+
+with Cache(Path("."), readonly=True) as cache:  # 使用 ASTOCK_HOME 时改为对应目录
+    attempt = cache.latest("limit_up", "2026-12-24", include_records=False)
+    saved = cache.latest("limit_up", "2026-12-24", available_only=True)
+    if saved:
+        records = saved["records"]  # 读取时校验记录摘要
+        # attempt 和 saved 的 capture_id 不同时，saved 是上次保存的结果。
+```
+
 ## 目录结构
 
 ```
@@ -128,6 +161,8 @@ astock-data-toolkit/
 ├── info_backfill_fin_abstract.py        # 财务摘要回填 → SQLite
 ├── info_backfill_holder_changes.py      # 三所增减持回填 → SQLite
 ├── info_weekly_update.py                # 信息库周增量（公告驱动财报重拉）
+├── collect_market_activity.py           # 盘后股票池与当前概念成分采集入口
+├── market_activity/                     # 来源采集、校验、续采与本地版本缓存
 ├── run_weekly_update.sh                 # 周更总入口（cron 挂它）
 ├── minute/                              # 分钟线（通达信 pytdx 直连，无需安装任何客户端）
 │   ├── tdx_download.py                  # 全市场首刷 5min / 1min（断点续传 + 硬停 + 多节点轮换）
@@ -163,7 +198,7 @@ astock-data-toolkit/
 
 同类工具的文档不会告诉你这些，但每一条都会在你全量跑到 60% 的时候找上门：
 
-1. **东方财富接口会封 IP**。`_em` 后缀接口高频拉取一次全量后 IP 即被拉黑（亲测，至今未解封）。本管线全程不依赖东财：日线走腾讯源，估值走 baostock + 巨潮。
+1. **东方财富接口会封 IP**。`_em` 后缀接口高频拉取一次全量后 IP 即被拉黑（亲测，至今未解封）。原行情日线走腾讯源，估值走 baostock + 巨潮；竞价以及新增的股票池、概念成分使用东方财富，必须控制请求频率，限流后停止而不连续重试。
 2. **百度估值接口有隐形下采样**。"近五年"参数最多返回约 1100 行，即隔日采样——用它做日粒度估值会有 44% 缺失。本管线的 V4 方案：pe/pb 取 baostock，股本时间线取巨潮股本变动 + 季报兜底，`close × total_share` 算真实市值，与主流口径中位差仅 0.017%。
 3. **巨潮全市场公告查询的 `hasMore` 恒为 true**（实测翻 3000 页都不停）。翻页终止必须靠"连续 N 页零新增"判断，不能信接口字段。
 4. **baostock 服务端限 4 并发**。开 8 进程没有任何提升；同进程多线程共享 TCP 会随机 decode error，必须多进程。
